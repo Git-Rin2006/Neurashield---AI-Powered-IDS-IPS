@@ -105,23 +105,15 @@ The NeuraShield web dashboard provides a centralized interface for monitoring ne
 
 ### Command Center
 
-![NeuraShield Dashboard](docs/images/dashboard-overview.png)
-
 *Overview of system health, packet statistics, active flows, threat events, and blocked hosts.*
 
 ### Live Network Traffic
-
-![NeuraShield Live Traffic](docs/images/live-traffic.png)
 
 *Monitor active network conversations and traffic statistics.*
 
 ### Incidents and Forensics
 
-![NeuraShield Forensics](docs/images/forensics.png)
-
 *Review security incidents and preserved forensic evidence.*
-
-> Add your actual dashboard screenshots to `docs/images/` using the filenames above. These preview images are placeholders until the screenshots are committed.
 
 ---
 
