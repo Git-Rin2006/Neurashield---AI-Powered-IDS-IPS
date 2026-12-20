@@ -1,38 +1,42 @@
 # Python
 __pycache__/
 *.py[cod]
-*$py.class
 
 # Virtual environments
-.venv/
 venv/
+.venv/
 env/
 
-# IDE
-.vscode/
-.idea/
+# Secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
 
-# OS
-.DS_Store
-Thumbs.db
+# Databases
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Runtime data
+evidence/
+reports/
+test-results/
+
+# OpenCode local configuration
+.opencode/
+
+# Dataset files (download separately)
+models/KDDTrain+.txt
+models/KDDTest+.txt
 
 # Logs
 *.log
 
-# Packet captures
-*.pcap
-*.pcapng
-
-# Secrets / credentials
-.env
-*.pem
-*.key
-credentials.*
-secrets.*
-
-# Database
-*.db
-*.sqlite3
-
-# Local backups
-*_backup.py
+# System/editor files
+.DS_Store
+.vscode/
+.idea/

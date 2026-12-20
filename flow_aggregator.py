@@ -1,85 +1,34 @@
 #!/usr/bin/env python3
-
-"""
-NeuraShield - Stage 3
-Secure Network Flow Aggregation Engine
-
-Responsibilities:
-    - Convert packet metadata into bidirectional network flows
-    - Maintain canonical 5-tuple flow keys
-    - Track traffic direction reliably
-    - Track TCP flags
-    - Aggregate packets and bytes
-    - Track destination ports correctly
-    - Calculate source-level destination-port diversity
-    - Calculate connection frequency
-    - Expire inactive flows
-    - Provide ML-ready feature dictionaries
-
-Security design:
-    - No payload inspection
-    - No raw packet storage
-    - Bounded in-memory state
-    - Thread-safe aggregation
-    - Input validation
-    - Deduplication handled before aggregation
-"""
-
+"""Bounded bidirectional flows. Metadata and PCAP evidence are separate stores."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from threading import RLock
-from typing import Optional, Tuple, Dict, List, Set
-from collections import defaultdict, deque
+import copy
+import ipaddress
+import math
+import os
 import time
+from collections import OrderedDict, deque
+from dataclasses import dataclass, field
+from itertools import islice
+from threading import RLock
+from typing import Optional, Tuple
 
-
-# ============================================================
-# CONFIGURATION
-# ============================================================
-
-# A flow is finalized after this period of inactivity.
 FLOW_INACTIVITY_TIMEOUT = 5.0
-
-# Window used for source-level connection frequency.
 CONNECTION_WINDOW = 60.0
-
-# Window used for source-level destination-port diversity.
 DESTINATION_PORT_WINDOW = 5.0
-
-# Protection against accidentally creating unlimited flows.
 MAX_ACTIVE_FLOWS = 50000
-
-# Protection against unlimited connection-history growth.
-MAX_CONNECTION_HISTORY = 100000
-
-# Protection against unlimited destination-port-history growth.
-MAX_DESTINATION_PORT_HISTORY = 100000
-
-
-# ============================================================
-# DATA TYPES
-# ============================================================
-
+MAX_CONNECTION_HISTORY = 4096
+MAX_DESTINATION_PORT_HISTORY = 65536
+MAX_SOURCES = 10000
+MAX_TOTAL_HISTORY_ENTRIES = 65536
+MAX_FLOW_INTERFACES = 16
+MAX_TELEMETRY_FLOWS = 1000
 Endpoint = Tuple[str, Optional[int]]
-
-FlowKey = Tuple[
-    str,
-    str,
-    Optional[int],
-    Optional[int],
-    int,
-]
+FlowKey = Tuple[str, str, Optional[int], Optional[int], int]
 
 
 @dataclass(frozen=True)
 class PacketMetadata:
-    """
-    Sanitized packet metadata.
-
-    Payload is intentionally excluded.
-    """
-
     timestamp: float
     source_ip: str
     destination_ip: str
@@ -89,1396 +38,506 @@ class PacketMetadata:
     packet_size: int
     tcp_flags: str = ""
     interface: str = ""
+    icmp_type: Optional[int] = None
+    dns_label_length: int = 0
+    dns_label_entropy: float = 0.0
 
 
 @dataclass
 class FlowRecord:
-    """
-    Bidirectional network flow.
-    """
-
     endpoint_a: Endpoint
     endpoint_b: Endpoint
     protocol: int
-
     start_time: float
     last_time: float
-
     initiator: Optional[Endpoint] = None
-
     total_packets: int = 0
     total_bytes: int = 0
-
     packets_a_to_b: int = 0
     packets_b_to_a: int = 0
-
     bytes_a_to_b: int = 0
     bytes_b_to_a: int = 0
-
     syn_count: int = 0
+    syn_ack_count: int = 0
     ack_count: int = 0
     fin_count: int = 0
     rst_count: int = 0
+    destination_ports: set = field(default_factory=set)
+    interfaces: set = field(default_factory=set)
+    snapshot_ids: list = field(default_factory=list, repr=False)
+    known_attack: bool = False
+    connection_recorded: bool = False
+    last_analyzed_packets: int = 0
+    feature_snapshot: Optional[dict] = field(default=None, repr=False)
 
-    # Destination ports observed from this flow's initiator.
-    #
-    # Since a 5-tuple flow contains one destination port,
-    # this is normally a set of size 1 for a valid TCP/UDP flow.
-    #
-    # Source-level destination-port diversity is tracked separately.
-    destination_ports: Set[int] = field(default_factory=set)
-
-    # Track which interfaces observed the flow.
-    interfaces: Set[str] = field(default_factory=set)
-
-
-# ============================================================
-# FLOW AGGREGATOR
-# ============================================================
 
 class FlowAggregator:
-
-    def __init__(
-        self,
-        timeout: float = FLOW_INACTIVITY_TIMEOUT,
-        connection_window: float = CONNECTION_WINDOW,
-        destination_port_window: float = DESTINATION_PORT_WINDOW,
-        max_active_flows: int = MAX_ACTIVE_FLOWS,
-    ):
-
-        if timeout <= 0:
-            raise ValueError(
-                "Flow inactivity timeout must be greater than zero."
-            )
-
-        if connection_window <= 0:
-            raise ValueError(
-                "Connection window must be greater than zero."
-            )
-
-        if destination_port_window <= 0:
-            raise ValueError(
-                "Destination-port window must be greater than zero."
-            )
-
-        if max_active_flows <= 0:
-            raise ValueError(
-                "Maximum active flows must be greater than zero."
-            )
-
+    def __init__(self, timeout=FLOW_INACTIVITY_TIMEOUT,
+                 connection_window=CONNECTION_WINDOW,
+                  destination_port_window=DESTINATION_PORT_WINDOW,
+                  max_active_flows=MAX_ACTIVE_FLOWS, max_sources=MAX_SOURCES,
+                  pcap_enabled=None, pcap_flow_packets=32, pcap_flow_bytes=65536,
+                  pcap_global_packets=4096, pcap_global_bytes=8 * 1024 * 1024,
+                  pcap_snaplen=2048, on_evict=None, max_history_entries=MAX_TOTAL_HISTORY_ENTRIES):
+        if min(timeout, connection_window, destination_port_window,
+               max_active_flows, max_sources, max_history_entries) <= 0:
+            raise ValueError("Flow limits and windows must be positive")
         self.timeout = float(timeout)
         self.connection_window = float(connection_window)
-        self.destination_port_window = float(
-            destination_port_window
-        )
+        self.destination_port_window = float(destination_port_window)
         self.max_active_flows = int(max_active_flows)
-
-        self.active_flows: Dict[FlowKey, FlowRecord] = {}
-
-        # Source IP -> timestamps of initiated connections.
-        self.connection_history = defaultdict(deque)
-
-        # Source IP -> (timestamp, destination_port)
-        #
-        # Used to calculate how many distinct destination ports
-        # a source contacted during the recent behavioral window.
-        self.destination_port_history = defaultdict(deque)
-
+        self.max_sources = int(max_sources)
+        self.max_history_entries = int(max_history_entries)
+        self.active_flows = OrderedDict()
+        self.connection_history = OrderedDict()
+        self.destination_port_history = OrderedDict()
+        self.packet_history = OrderedDict()
+        self.auth_history = OrderedDict()
+        self.destination_syn_history = OrderedDict()
+        self.node_last_seen = OrderedDict()
+        self.source_last_seen = OrderedDict()
+        self._history_sizes = {name: 0 for name in ("connection_history", "destination_port_history",
+                                                   "packet_history", "auth_history", "destination_syn_history")}
         self.lock = RLock()
-
-        self.accepted_packets = 0
-        self.rejected_packets = 0
-        self.duplicate_packets = 0
-
-
-    # ========================================================
-    # VALIDATION
-    # ========================================================
-
-    @staticmethod
-    def _valid_ip(value: str) -> bool:
-        return (
-            isinstance(value, str)
-            and 0 < len(value) <= 45
-        )
-
+        self.accepted_packets = self.rejected_packets = self.duplicate_packets = 0
+        self.evicted_flows = self.dropped_flows = self.history_evictions = 0
+        self.on_evict = on_evict
+        self._completed = deque()
+        self._last_cleanup = 0.0
+        self.pcap_enabled = (os.environ.get("NEURASHIELD_PCAP_ENABLED", "true").lower()
+                             not in {"0", "false", "no", "off"}
+                             if pcap_enabled is None else bool(pcap_enabled))
+        self.pcap_flow_packets = max(0, int(pcap_flow_packets))
+        self.pcap_flow_bytes = max(0, int(pcap_flow_bytes))
+        self.pcap_global_packets = max(0, int(pcap_global_packets))
+        self.pcap_global_bytes = max(0, int(pcap_global_bytes))
+        self.pcap_snaplen = max(0, int(pcap_snaplen))
+        self._snapshots = OrderedDict()
+        self._snapshot_sequence = self._snapshot_bytes = 0
 
     @staticmethod
-    def _valid_port(value: Optional[int]) -> bool:
-        return (
-            value is None
-            or (
-                isinstance(value, int)
-                and 0 <= value <= 65535
-            )
-        )
-
+    def _valid_ip(value):
+        try:
+            return isinstance(value, str) and bool(ipaddress.ip_address(value))
+        except ValueError:
+            return False
 
     @staticmethod
-    def _valid_protocol(value: int) -> bool:
-        return (
-            isinstance(value, int)
-            and 0 <= value <= 255
-        )
-
+    def _valid_port(value):
+        return value is None or (type(value) is int and 0 <= value <= 65535)
 
     @staticmethod
-    def _valid_packet_size(value: int) -> bool:
-        return (
-            isinstance(value, int)
-            and 0 < value <= 65535
-        )
-
-
-    def validate_packet(
-        self,
-        packet: PacketMetadata
-    ) -> bool:
-
-        if not isinstance(packet, PacketMetadata):
-            return False
-
-        if not self._valid_ip(packet.source_ip):
-            return False
-
-        if not self._valid_ip(packet.destination_ip):
-            return False
-
-        if not self._valid_port(packet.source_port):
-            return False
-
-        if not self._valid_port(packet.destination_port):
-            return False
-
-        if not self._valid_protocol(packet.protocol):
-            return False
-
-        if not self._valid_packet_size(packet.packet_size):
-            return False
-
-        if not isinstance(
-            packet.timestamp,
-            (int, float)
-        ):
-            return False
-
-        if packet.timestamp < 0:
-            return False
-
-        return True
-
-
-    # ========================================================
-    # FLOW KEY
-    # ========================================================
+    def _valid_protocol(value):
+        return type(value) is int and 0 <= value <= 255
 
     @staticmethod
-    def create_flow_key(
-        packet: PacketMetadata
-    ) -> FlowKey:
+    def _valid_packet_size(value):
+        return type(value) is int and 0 < value <= 65535
 
-        endpoint_1 = (
-            packet.source_ip,
-            packet.source_port
-        )
-
-        endpoint_2 = (
-            packet.destination_ip,
-            packet.destination_port
-        )
-
-        # Canonical ordering makes the flow bidirectional.
-        if endpoint_1 <= endpoint_2:
-            first = endpoint_1
-            second = endpoint_2
-        else:
-            first = endpoint_2
-            second = endpoint_1
-
-        return (
-            first[0],
-            second[0],
-            first[1],
-            second[1],
-            packet.protocol,
-        )
-
-
-    # ========================================================
-    # INITIATOR DETECTION
-    # ========================================================
+    def validate_packet(self, packet):
+        return (isinstance(packet, PacketMetadata)
+                and self._valid_ip(packet.source_ip)
+                and self._valid_ip(packet.destination_ip)
+                and self._valid_port(packet.source_port)
+                and self._valid_port(packet.destination_port)
+                and self._valid_protocol(packet.protocol)
+                and self._valid_packet_size(packet.packet_size)
+                and isinstance(packet.timestamp, (int, float))
+                and not isinstance(packet.timestamp, bool)
+                and math.isfinite(packet.timestamp) and packet.timestamp >= 0
+                and isinstance(packet.tcp_flags, str) and len(packet.tcp_flags) <= 16
+                and isinstance(packet.interface, str) and len(packet.interface) <= 128
+                and (packet.icmp_type is None or type(packet.icmp_type) is int
+                     and 0 <= packet.icmp_type <= 255)
+                and type(packet.dns_label_length) is int and 0 <= packet.dns_label_length <= 255
+                and isinstance(packet.dns_label_entropy, (int, float))
+                and math.isfinite(packet.dns_label_entropy) and 0 <= packet.dns_label_entropy <= 8)
 
     @staticmethod
-    def _detect_initiator(
-        packet: PacketMetadata
-    ) -> Optional[Endpoint]:
+    def create_flow_key(packet):
+        first, second = sorted([(packet.source_ip, packet.source_port),
+                                (packet.destination_ip, packet.destination_port)],
+                               key=lambda ep: (ep[0], -1 if ep[1] is None else ep[1]))
+        return first[0], second[0], first[1], second[1], packet.protocol
 
-        flags = (
-            packet.tcp_flags or ""
-        ).upper()
-
-        source = (
-            packet.source_ip,
-            packet.source_port
-        )
-
-        destination = (
-            packet.destination_ip,
-            packet.destination_port
-        )
-
-        # SYN without ACK = connection initiator.
-        if "S" in flags and "A" not in flags:
-            return source
-
-        # SYN-ACK = reverse endpoint is initiator.
-        if "S" in flags and "A" in flags:
+    @staticmethod
+    def _detect_initiator(packet):
+        source = (packet.source_ip, packet.source_port)
+        destination = (packet.destination_ip, packet.destination_port)
+        flags = packet.tcp_flags.upper()
+        if packet.protocol == 6 and "S" in flags and "A" in flags:
             return destination
+        # Orient connectionless traffic by its first observation. A missing ICMP
+        # request cannot establish the initiator of an observed reply.
+        return source
 
-        return None
+    def capture_snapshot(self, packet):
+        """Global byte/packet budget includes evidence waiting in the queue."""
+        if not self.pcap_enabled or not self.pcap_snaplen:
+            return None
+        from scapy.all import Ether, IP
+        raw = bytes(packet)[:self.pcap_snaplen]
+        if not raw or len(raw) > self.pcap_global_bytes:
+            return None
+        snapshot = Ether(raw) if packet.haslayer(Ether) else IP(raw)
+        snapshot.time = float(getattr(packet, "time", time.time()))
+        with self.lock:
+            if not self.pcap_global_packets:
+                return None
+            while self._snapshots and (len(self._snapshots) >= self.pcap_global_packets
+                                      or self._snapshot_bytes + len(raw) > self.pcap_global_bytes):
+                self._drop_snapshot(next(iter(self._snapshots)))
+            self._snapshot_sequence += 1
+            token = self._snapshot_sequence
+            self._snapshots[token] = (snapshot, len(raw), None)
+            self._snapshot_bytes += len(raw)
+            return token
 
+    def _drop_snapshot(self, token):
+        entry = self._snapshots.pop(token, None)
+        if entry:
+            self._snapshot_bytes -= entry[1]
+            owner = entry[2]
+            if owner is not None and token in owner.snapshot_ids:
+                owner.snapshot_ids.remove(token)
 
-    # ========================================================
-    # UPDATE FLOW
-    # ========================================================
+    def discard_snapshot(self, token):
+        with self.lock:
+            self._drop_snapshot(token)
 
-    def update(
-        self,
-        packet: PacketMetadata
-    ) -> Optional[FlowRecord]:
+    def _attach_snapshot(self, flow, token):
+        entry = self._snapshots.get(token)
+        if entry is None:
+            return
+        size = entry[1]
+        if not self.pcap_flow_packets or size > self.pcap_flow_bytes:
+            self._drop_snapshot(token)
+            return
+        while flow.snapshot_ids and (len(flow.snapshot_ids) >= self.pcap_flow_packets
+                                    or sum(self._snapshots[t][1] for t in flow.snapshot_ids
+                                           if t in self._snapshots) + size > self.pcap_flow_bytes):
+            self._drop_snapshot(flow.snapshot_ids[0])
+        flow.snapshot_ids.append(token)
+        self._snapshots[token] = (entry[0], size, flow)
 
+    def get_flow_packets(self, flow):
+        """Internal forensic accessor; never serialize through telemetry."""
+        with self.lock:
+            return [self._snapshots[t][0] for t in flow.snapshot_ids if t in self._snapshots]
+
+    def get_incident_packets(self, flow):
+        """Include bounded cross-flow context for scans/floods from this source."""
+        with self.lock:
+            source = (flow.initiator or flow.endpoint_a)[0]
+            observation = (flow.feature_snapshot or {}).get("observation_time", flow.last_time)
+            cutoff = observation - self.destination_port_window
+            packets = [packet for packet, _, owner in self._snapshots.values()
+                       if owner is not None and (owner.initiator or owner.endpoint_a)[0] == source
+                       and cutoff <= float(packet.time) <= observation]
+            return packets or self.get_flow_packets(flow)
+
+    def release_flow(self, flow):
+        with self.lock:
+            for token in list(flow.snapshot_ids):
+                self._drop_snapshot(token)
+
+    def get_pcap_status(self):
+        with self.lock:
+            return {"enabled": self.pcap_enabled, "retained_packets": len(self._snapshots),
+                    "retained_bytes": self._snapshot_bytes,
+                    "global_packet_limit": self.pcap_global_packets,
+                    "global_byte_limit": self.pcap_global_bytes,
+                    "per_flow_packet_limit": self.pcap_flow_packets,
+                    "per_flow_byte_limit": self.pcap_flow_bytes, "snaplen": self.pcap_snaplen}
+
+    def _cleanup_histories(self, now):
+        if now - self._last_cleanup < 1.0:
+            return
+        self._last_cleanup = now
+        cutoff = now - max(self.connection_window, self.destination_port_window)
+        for source, last in list(self.source_last_seen.items()):
+            if last < cutoff:
+                self._remove_source(source)
+
+    def _remove_source(self, source):
+        self.source_last_seen.pop(source, None)
+        for name in ("connection_history", "destination_port_history", "packet_history"):
+            removed = getattr(self, name).pop(source, ())
+            self._history_sizes[name] -= len(removed)
+
+    def _bound_history(self, name, key, size_before):
+        mapping = getattr(self, name)
+        self._history_sizes[name] += len(mapping[key]) - size_before
+        mapping.move_to_end(key)
+        while (len(mapping) > self.max_sources or self._history_sizes[name] > self.max_history_entries):
+            self._history_sizes[name] -= len(mapping.popitem(last=False)[1])
+            self.history_evictions += 1
+
+    def _append_history(self, name, key, item, now, window, per_source_limit):
+        mapping = getattr(self, name)
+        history = mapping.setdefault(key, deque(maxlen=per_source_limit))
+        before = len(history)
+        history.append(item)
+        cutoff = now - window
+        while history and (history[0][0] if isinstance(history[0], tuple) else history[0]) < cutoff:
+            history.popleft()
+        self._bound_history(name, key, before)
+
+    def _touch_source(self, source, now):
+        self.source_last_seen[source] = max(now, self.source_last_seen.get(source, 0))
+        self.source_last_seen.move_to_end(source)
+        while len(self.source_last_seen) > self.max_sources:
+            self._remove_source(next(iter(self.source_last_seen)))
+            self.history_evictions += 1
+
+    def _record_connection(self, source, timestamp):
+        self._append_history("connection_history", source, timestamp, timestamp,
+                             self.connection_window, MAX_CONNECTION_HISTORY)
+
+    def _record_destination_port(self, source, port, timestamp):
+        history = self.destination_port_history.setdefault(source, {})
+        before = len(history)
+        history[port] = max(timestamp, history.get(port, 0))
+        cutoff = timestamp - self.destination_port_window
+        for stale in [p for p, seen in history.items() if seen < cutoff]:
+            del history[stale]
+        self._bound_history("destination_port_history", source, before)
+
+    def get_connection_frequency(self, source_ip, current_time):
+        with self.lock:
+            return sum(current_time - self.connection_window <= t <= current_time
+                       for t in self.connection_history.get(source_ip, ()))
+
+    def get_unique_destination_ports(self, source_ip, current_time):
+        with self.lock:
+            return sum(current_time - self.destination_port_window <= t <= current_time
+                       for t in self.destination_port_history.get(source_ip, {}).values())
+
+    def update(self, packet, snapshot_id=None):
         if not self.validate_packet(packet):
-
             with self.lock:
                 self.rejected_packets += 1
-
+                self._drop_snapshot(snapshot_id)
             return None
-
+        evicted = None
         with self.lock:
-
+            self._cleanup_histories(packet.timestamp)
             key = self.create_flow_key(packet)
-
             flow = self.active_flows.get(key)
-
-            # ------------------------------------------------
-            # New flow
-            # ------------------------------------------------
-
+            flags = packet.tcp_flags.upper()
+            if flow is not None and (packet.timestamp - flow.last_time >= self.timeout
+                                     or ("S" in flags and "A" not in flags
+                                         and (flow.fin_count or flow.rst_count))):
+                evicted = self._finalize(self.active_flows.pop(key))
+                flow = None
             if flow is None:
-
                 if len(self.active_flows) >= self.max_active_flows:
-                    self._expire_oldest_flow()
-
-                endpoint_a = (
-                    key[0],
-                    key[2]
-                )
-
-                endpoint_b = (
-                    key[1],
-                    key[3]
-                )
-
-                initiator = self._detect_initiator(
-                    packet
-                )
-
-                flow = FlowRecord(
-                    endpoint_a=endpoint_a,
-                    endpoint_b=endpoint_b,
-                    protocol=packet.protocol,
-                    start_time=packet.timestamp,
-                    last_time=packet.timestamp,
-                    initiator=initiator,
-                )
-
+                    oldest = self._finalize(self.active_flows.popitem(last=False)[1])
+                    self.evicted_flows += 1
+                    self._queue_completed(oldest)
+                flow = FlowRecord((key[0], key[2]), (key[1], key[3]), packet.protocol,
+                                  packet.timestamp, packet.timestamp,
+                                  initiator=self._detect_initiator(packet))
                 self.active_flows[key] = flow
-
-                # Record source-level connection initiation.
-                if initiator is not None:
-
-                    self._record_connection(
-                        initiator[0],
-                        packet.timestamp
-                    )
-
-
-            # ------------------------------------------------
-            # Existing flow
-            # ------------------------------------------------
-
-            flow.last_time = max(
-                flow.last_time,
-                packet.timestamp
-            )
-
-            if packet.interface:
-                flow.interfaces.add(
-                    packet.interface
-                )
-
-            source = (
-                packet.source_ip,
-                packet.source_port
-            )
-
-            destination = (
-                packet.destination_ip,
-                packet.destination_port
-            )
-
-            # If initiator wasn't known yet, learn it from TCP.
-            if flow.initiator is None:
-
-                detected = self._detect_initiator(
-                    packet
-                )
-
-                if detected is not None:
-
-                    flow.initiator = detected
-
-                    self._record_connection(
-                        detected[0],
-                        packet.timestamp
-                    )
-
-            # ------------------------------------------------
-            # Direction accounting
-            # ------------------------------------------------
-
+                initiator_ip = flow.initiator[0]
+                self._touch_source(initiator_ip, packet.timestamp)
+                if packet.protocol != 6 or "S" in flags:
+                    self._record_connection(initiator_ip, packet.timestamp)
+                    flow.connection_recorded = True
+                    if packet.protocol == 6:
+                        service = flow.endpoint_b if flow.initiator == flow.endpoint_a else flow.endpoint_a
+                        if service[1] in {21, 22, 23, 3389, 5900}:
+                            auth_key = (initiator_ip, service[0], service[1])
+                            self._append_history("auth_history", auth_key, packet.timestamp,
+                                                 packet.timestamp, self.connection_window, 512)
+            self.active_flows.move_to_end(key)
+            flow.last_time = max(flow.last_time, packet.timestamp)
+            if packet.interface and len(flow.interfaces) < MAX_FLOW_INTERFACES:
+                flow.interfaces.add(packet.interface)
+            source = (packet.source_ip, packet.source_port)
             if source == flow.endpoint_a:
-
                 flow.packets_a_to_b += 1
                 flow.bytes_a_to_b += packet.packet_size
-
-            elif source == flow.endpoint_b:
-
+            else:
                 flow.packets_b_to_a += 1
                 flow.bytes_b_to_a += packet.packet_size
-
-            # ------------------------------------------------
-            # Total statistics
-            # ------------------------------------------------
-
             flow.total_packets += 1
             flow.total_bytes += packet.packet_size
-
-            # ------------------------------------------------
-            # TCP flags
-            # ------------------------------------------------
-
-            flags = (
-                packet.tcp_flags or ""
-            ).upper()
-
-            if "S" in flags:
-                flow.syn_count += 1
-
-            if "A" in flags:
-                flow.ack_count += 1
-
-            if "F" in flags:
-                flow.fin_count += 1
-
-            if "R" in flags:
-                flow.rst_count += 1
-
-            # ------------------------------------------------
-            # Flow-level destination-port tracking
-            # ------------------------------------------------
-
-            # Only count ports contacted by the initiator.
-            #
-            # This is kept as flow metadata.
-            # Source-level destination-port diversity is handled
-            # separately below.
-            if (
-                flow.initiator is not None
-                and source == flow.initiator
-                and packet.destination_port is not None
-            ):
-
-                flow.destination_ports.add(
-                    packet.destination_port
-                )
-
-            # ------------------------------------------------
-            # Source-level destination-port tracking
-            # ------------------------------------------------
-
-            # Every source -> destination-port observation is
-            # recorded for behavioral analysis.
-            #
-            # This is intentionally source-level rather than
-            # flow-level because a port scan creates many
-            # different 5-tuple flows.
-            if packet.destination_port is not None:
-
-                self._record_destination_port(
-                    packet.source_ip,
-                    packet.destination_port,
-                    packet.timestamp
-                )
-
+            if packet.protocol == 6:
+                flow.syn_count += int("S" in flags and "A" not in flags)
+                flow.syn_ack_count += int("S" in flags and "A" in flags)
+                flow.ack_count += int("A" in flags)
+                flow.fin_count += int("F" in flags)
+                flow.rst_count += int("R" in flags)
+            initiator_ip = flow.initiator[0]
+            self._touch_source(packet.source_ip, packet.timestamp)
+            self._touch_source(initiator_ip, packet.timestamp)
+            if source == flow.initiator and packet.destination_port is not None:
+                flow.destination_ports.add(packet.destination_port)
+                self._record_destination_port(initiator_ip, packet.destination_port, packet.timestamp)
+            self._append_history("packet_history", initiator_ip,
+                                 (packet.timestamp, packet.protocol,
+                                  int(packet.protocol == 6 and "S" in flags and "A" not in flags),
+                                  int(packet.protocol == 6 and "A" in flags), source == flow.initiator,
+                                  packet.dns_label_length, packet.dns_label_entropy),
+                                 packet.timestamp, self.destination_port_window, MAX_CONNECTION_HISTORY)
+            if packet.protocol == 6 and "S" in flags and "A" not in flags:
+                self._append_history("destination_syn_history", packet.destination_ip,
+                                     (packet.timestamp, packet.source_ip), packet.timestamp,
+                                     self.destination_port_window, MAX_CONNECTION_HISTORY)
+            for node in (packet.source_ip, packet.destination_ip):
+                self.node_last_seen[node] = max(packet.timestamp, self.node_last_seen.get(node, 0))
+                self.node_last_seen.move_to_end(node)
+            while len(self.node_last_seen) > self.max_sources * 2:
+                self.node_last_seen.popitem(last=False)
+            self._attach_snapshot(flow, snapshot_id)
             self.accepted_packets += 1
+            if evicted:
+                self._queue_completed(evicted)
+            completed = list(self._completed) if self.on_evict else []
+            if self.on_evict:
+                self._completed.clear()
+        for old in completed:
+            try:
+                self.on_evict(old)
+            finally:
+                self.release_flow(old)
+        return flow
 
-            return flow
+    def _queue_completed(self, flow):
+        if len(self._completed) >= self.max_active_flows:
+            self.release_flow(self._completed.popleft())
+            self.dropped_flows += 1
+        self._completed.append(flow)
 
+    def _finalize(self, flow):
+        flow.feature_snapshot = self._features(flow, flow.last_time)
+        return flow
 
-    # ========================================================
-    # CONNECTION HISTORY
-    # ========================================================
-
-    def _record_connection(
-        self,
-        source_ip: str,
-        timestamp: float
-    ):
-
-        history = self.connection_history[
-            source_ip
-        ]
-
-        history.append(timestamp)
-
-        self._prune_connection_history(
-            source_ip,
-            timestamp
-        )
-
-
-    def _prune_connection_history(
-        self,
-        source_ip: str,
-        current_time: float
-    ):
-
-        history = self.connection_history[
-            source_ip
-        ]
-
-        cutoff = (
-            current_time
-            - self.connection_window
-        )
-
-        while history and history[0] < cutoff:
-            history.popleft()
-
-        # Hard memory protection.
-        while len(history) > MAX_CONNECTION_HISTORY:
-            history.popleft()
-
-
-    def get_connection_frequency(
-        self,
-        source_ip: str,
-        current_time: float
-    ) -> int:
-
+    def get_expired_flows(self, current_time=None):
+        now = time.time() if current_time is None else current_time
         with self.lock:
+            result = list(self._completed)
+            self._completed.clear()
+            for key, flow in list(self.active_flows.items()):
+                if now - flow.last_time >= self.timeout:
+                    result.append(self._finalize(self.active_flows.pop(key)))
+            self._cleanup_histories(now)
+            return result
 
-            self._prune_connection_history(
-                source_ip,
-                current_time
-            )
-
-            return len(
-                self.connection_history[source_ip]
-            )
-
-
-    # ========================================================
-    # DESTINATION PORT HISTORY
-    # ========================================================
-
-    def _record_destination_port(
-        self,
-        source_ip: str,
-        destination_port: int,
-        timestamp: float
-    ):
-
-        history = self.destination_port_history[
-            source_ip
-        ]
-
-        history.append(
-            (
-                timestamp,
-                destination_port
-            )
-        )
-
-        self._prune_destination_port_history(
-            source_ip,
-            timestamp
-        )
-
-
-    def _prune_destination_port_history(
-        self,
-        source_ip: str,
-        current_time: float
-    ):
-
-        history = self.destination_port_history[
-            source_ip
-        ]
-
-        cutoff = (
-            current_time
-            - self.destination_port_window
-        )
-
-        while history:
-
-            timestamp, _ = history[0]
-
-            if timestamp < cutoff:
-                history.popleft()
-            else:
-                break
-
-        # Hard memory protection.
-        while (
-            len(history)
-            > MAX_DESTINATION_PORT_HISTORY
-        ):
-            history.popleft()
-
-
-    def get_unique_destination_ports(
-        self,
-        source_ip: str,
-        current_time: float
-    ) -> int:
-        """
-        Return the number of distinct destination ports contacted
-        by a source IP during the configured destination-port window.
-
-        This is a source-level behavioral feature.
-
-        Example:
-
-            source IP: 10.10.10.10
-
-            5-second window:
-                port 22
-                port 23
-                port 80
-                port 443
-                port 8080
-
-            result:
-                5
-        """
-
+    def snapshot_flows(self, current_time=None, changed_only=True):
+        """Snapshots allow periodic detection even for flows which never go idle."""
         with self.lock:
+            result = []
+            for flow in self.active_flows.values():
+                if changed_only and flow.last_analyzed_packets == flow.total_packets:
+                    continue
+                snapshot = copy.copy(flow)
+                snapshot.snapshot_ids = list(flow.snapshot_ids)
+                snapshot.interfaces = set(flow.interfaces)
+                snapshot.destination_ports = set(flow.destination_ports)
+                snapshot.feature_snapshot = self._features(
+                    flow, flow.last_time if current_time is None else current_time)
+                if changed_only:
+                    flow.last_analyzed_packets = flow.total_packets
+                result.append(snapshot)
+            return result
 
-            self._prune_destination_port_history(
-                source_ip,
-                current_time
-            )
-
-            cutoff = (
-                current_time
-                - self.destination_port_window
-            )
-
-            ports = {
-                destination_port
-                for timestamp, destination_port
-                in self.destination_port_history[
-                    source_ip
-                ]
-                if timestamp >= cutoff
-            }
-
-            return len(ports)
-
-
-    # ========================================================
-    # FLOW EXPIRATION
-    # ========================================================
-
-    def _expire_oldest_flow(self):
-
-        if not self.active_flows:
-            return
-
-        oldest_key = min(
-            self.active_flows,
-            key=lambda k:
-                self.active_flows[k].last_time
-        )
-
-        del self.active_flows[
-            oldest_key
-        ]
-
-
-    def get_expired_flows(
-        self,
-        current_time: Optional[float] = None
-    ) -> List[FlowRecord]:
-
-        if current_time is None:
-            current_time = time.time()
-
-        expired = []
-
+    def mark_attack(self, flow):
         with self.lock:
+            flow.known_attack = True
+            key = (flow.endpoint_a[0], flow.endpoint_b[0], flow.endpoint_a[1],
+                   flow.endpoint_b[1], flow.protocol)
+            active = self.active_flows.get(key)
+            if active and active.start_time == flow.start_time:
+                active.known_attack = True
 
-            for key, flow in list(
-                self.active_flows.items()
-            ):
-
-                inactivity = (
-                    current_time
-                    - flow.last_time
-                )
-
-                if inactivity >= self.timeout:
-
-                    expired.append(flow)
-
-                    del self.active_flows[key]
-
-        return expired
-
-
-    # ========================================================
-    # FLUSH EVERYTHING
-    # ========================================================
-
-    def flush(self) -> List[FlowRecord]:
-
+    def flush(self):
         with self.lock:
-
-            flows = list(
-                self.active_flows.values()
-            )
-
+            result = list(self._completed)
+            self._completed.clear()
+            result.extend(self._finalize(flow) for flow in self.active_flows.values())
             self.active_flows.clear()
+            return result
 
-            return flows
-
-
-    # ========================================================
-    # FEATURE GENERATION
-    # ========================================================
-
-    def generate_features(
-        self,
-        flow: FlowRecord
-    ) -> Dict:
-
-        duration = max(
-            0.0,
-            flow.last_time
-            - flow.start_time
-        )
-
-        packet_rate = (
-            flow.total_packets / duration
-            if duration > 0
-            else float(flow.total_packets)
-        )
-
-        byte_rate = (
-            flow.total_bytes / duration
-            if duration > 0
-            else float(flow.total_bytes)
-        )
-
-        average_packet_size = (
-            flow.total_bytes
-            / flow.total_packets
-            if flow.total_packets > 0
-            else 0.0
-        )
-
-        # -----------------------------------------------
-        # Reliable source/destination direction
-        # -----------------------------------------------
-
-        if flow.initiator == flow.endpoint_a:
-
-            source_ip = flow.endpoint_a[0]
-            source_port = flow.endpoint_a[1]
-
-            destination_ip = flow.endpoint_b[0]
-            destination_port = flow.endpoint_b[1]
-
-        elif flow.initiator == flow.endpoint_b:
-
-            source_ip = flow.endpoint_b[0]
-            source_port = flow.endpoint_b[1]
-
-            destination_ip = flow.endpoint_a[0]
-            destination_port = flow.endpoint_a[1]
-
-        else:
-
-            # Fallback when capture started mid-flow and
-            # no SYN was observed.
-            source_ip = flow.endpoint_a[0]
-            source_port = flow.endpoint_a[1]
-
-            destination_ip = flow.endpoint_b[0]
-            destination_port = flow.endpoint_b[1]
-
-        # -----------------------------------------------
-        # Connection frequency
-        # -----------------------------------------------
-
-        if flow.initiator is not None:
-
-            connection_frequency = (
-                self.get_connection_frequency(
-                    flow.initiator[0],
-                    flow.last_time
-                )
-            )
-
-        else:
-
-            connection_frequency = 0
-
-        # -----------------------------------------------
-        # Source-level destination-port diversity
-        # -----------------------------------------------
-
-        unique_destination_ports = (
-            self.get_unique_destination_ports(
-                source_ip,
-                flow.last_time
-            )
-        )
-
-        # -----------------------------------------------
-        # Flow-level destination-port count
-        # -----------------------------------------------
-
-        flow_destination_port_count = len(
-            flow.destination_ports
-        )
-
+    def _features(self, flow, now):
+        duration = max(0.0, flow.last_time - flow.start_time)
+        rate_duration = max(duration, 1.0)
+        forward_a = flow.initiator is None or flow.initiator == flow.endpoint_a
+        source, destination = ((flow.endpoint_a, flow.endpoint_b) if forward_a
+                               else (flow.endpoint_b, flow.endpoint_a))
+        bf = flow.bytes_a_to_b if forward_a else flow.bytes_b_to_a
+        br = flow.bytes_b_to_a if forward_a else flow.bytes_a_to_b
+        ports = self.get_unique_destination_ports(source[0], now)
+        average = flow.total_bytes / max(flow.total_packets, 1)
+        recent = [entry for entry in self.packet_history.get(source[0], ())
+                  if now - self.destination_port_window <= entry[0] <= now]
+        syn5 = sum(entry[2] for entry in recent)
+        ack5 = sum(entry[3] for entry in recent)
+        auth_attempts = sum(now - self.connection_window <= stamp <= now for stamp in
+                            self.auth_history.get((source[0], destination[0], destination[1]), ()))
+        target_syn = [(stamp, host) for stamp, host in self.destination_syn_history.get(destination[0], ())
+                      if now - self.destination_port_window <= stamp <= now]
+        suspicious_dns = sum(e[4] and e[5] >= 40 and e[6] >= 3.5 for e in recent)
         return {
-
-            "source_ip":
-                source_ip,
-
-            "destination_ip":
-                destination_ip,
-
-            "source_port":
-                source_port,
-
-            "destination_port":
-                destination_port,
-
-            "protocol":
-                flow.protocol,
-
-            "flow_duration":
-                round(
-                    duration,
-                    6
-                ),
-
-            "total_packets":
-                flow.total_packets,
-
-            "total_bytes":
-                flow.total_bytes,
-
-            "packet_rate":
-                round(
-                    packet_rate,
-                    4
-                ),
-
-            "byte_rate":
-                round(
-                    byte_rate,
-                    4
-                ),
-
-            "average_packet_size":
-                round(
-                    average_packet_size,
-                    4
-                ),
-
-            "syn_count":
-                flow.syn_count,
-
-            "ack_count":
-                flow.ack_count,
-
-            "fin_count":
-                flow.fin_count,
-
-            "rst_count":
-                flow.rst_count,
-
-            # IMPORTANT:
-            #
-            # This is now a SOURCE-LEVEL behavioral feature,
-            # not a property of one individual 5-tuple flow.
-            #
-            # It represents the number of distinct destination
-            # ports contacted by this source within the recent
-            # destination-port window.
-            "unique_destination_ports":
-                unique_destination_ports,
-
-            # Number of destination ports observed within this
-            # individual flow. Normally 0 or 1 because the
-            # destination port is part of the 5-tuple.
-            "flow_destination_port_count":
-                flow_destination_port_count,
-
-            "connection_frequency":
-                connection_frequency,
-
-            "packets_forward":
-                (
-                    flow.packets_a_to_b
-                    if flow.initiator
-                    == flow.endpoint_a
-                    else flow.packets_b_to_a
-                ),
-
-            "packets_reverse":
-                (
-                    flow.packets_b_to_a
-                    if flow.initiator
-                    == flow.endpoint_a
-                    else flow.packets_a_to_b
-                ),
-
-            "bytes_forward":
-                (
-                    flow.bytes_a_to_b
-                    if flow.initiator
-                    == flow.endpoint_a
-                    else flow.bytes_b_to_a
-                ),
-
-            "bytes_reverse":
-                (
-                    flow.bytes_b_to_a
-                    if flow.initiator
-                    == flow.endpoint_a
-                    else flow.bytes_a_to_b
-                ),
-
-            "interfaces":
-                sorted(
-                    flow.interfaces
-                ),
+            "source_ip": source[0], "destination_ip": destination[0],
+            "source_port": source[1], "destination_port": destination[1],
+            "protocol": flow.protocol, "protocol_name": protocol_name(flow.protocol),
+            "flow_duration": round(duration, 6), "duration": round(duration, 6),
+            "flow_duration_ms": round(duration * 1000, 3),
+            "total_packets": flow.total_packets, "total_bytes": flow.total_bytes,
+            "packet_rate": round(flow.total_packets / rate_duration, 4),
+            "byte_rate": round(flow.total_bytes / rate_duration, 4),
+            "outbound_byte_rate": round(bf / rate_duration, 4),
+            "inbound_byte_rate": round(br / rate_duration, 4),
+            "outbound_inbound_ratio": round(bf / max(br, 1), 4),
+            "average_packet_size": round(average, 4), "avg_packet_size": round(average, 4),
+            "syn_count": flow.syn_count, "syn_ack_count": flow.syn_ack_count,
+            "ack_count": flow.ack_count, "fin_count": flow.fin_count, "rst_count": flow.rst_count,
+            "syn_ack_ratio": round(flow.syn_count / max(flow.ack_count, 1), 4),
+            "syn_count_5s": syn5, "ack_count_5s": ack5,
+            "syn_ack_ratio_5s": round(syn5 / max(ack5, 1), 4),
+            "udp_packets_5s": sum(e[1] == 17 and e[4] for e in recent),
+            "icmp_packets_5s": sum(e[1] == 1 and e[4] for e in recent),
+            "behavior_window_seconds": self.destination_port_window,
+            "unique_destination_ports": ports, "unique_dst_ports": ports,
+            "flow_destination_port_count": len(flow.destination_ports),
+            "connection_frequency": self.get_connection_frequency(source[0], now),
+            "connection_window_seconds": self.connection_window,
+            "auth_attempts_60s": auth_attempts,
+            "destination_syn_count_5s": len(target_syn),
+            "destination_syn_sources_5s": len({host for _, host in target_syn}),
+            "suspicious_dns_queries_5s": suspicious_dns,
+            "packets_forward": flow.packets_a_to_b if forward_a else flow.packets_b_to_a,
+            "packets_reverse": flow.packets_b_to_a if forward_a else flow.packets_a_to_b,
+            "bytes_forward": bf, "bytes_reverse": br, "interfaces": sorted(flow.interfaces),
+            "first_seen": flow.start_time, "last_seen": flow.last_time,
+            "observation_time": now,
         }
 
+    def generate_features(self, flow, current_time=None):
+        with self.lock:
+            features = (flow.feature_snapshot if flow.feature_snapshot is not None
+                        else self._features(flow, flow.last_time if current_time is None else current_time))
+            return copy.deepcopy(features)
 
-# ============================================================
-# PROTOCOL HELPER
-# ============================================================
+    get_flow_features = generate_features
 
-def protocol_name(
-    protocol: int
-) -> str:
+    def get_active_flow_features(self, limit=100):
+        """Read metadata without consuming the reporter's changed-flow cursor."""
+        limit = max(0, min(int(limit), MAX_TELEMETRY_FLOWS))
+        with self.lock:
+            return [self.generate_features(flow) for flow in
+                    islice(reversed(self.active_flows.values()), limit)]
 
-    names = {
-        1: "ICMP",
-        6: "TCP",
-        17: "UDP",
-    }
+    def get_node_last_seen(self, ip):
+        with self.lock:
+            return self.node_last_seen.get(ip)
 
-    return names.get(
-        protocol,
-        f"PROTO-{protocol}"
-    )
 
+def protocol_name(protocol):
+    return {1: "ICMP", 6: "TCP", 17: "UDP"}.get(protocol, f"PROTO-{protocol}")
 
-# ============================================================
-# DISPLAY
-# ============================================================
 
-def print_flow(
-    flow: FlowRecord,
-    aggregator=None
-):
-
-    if aggregator is None:
-        aggregator = FlowAggregator()
-
-    features = (
-        aggregator.generate_features(
-            flow
-        )
-    )
-
-    print()
-    print("=" * 70)
-    print(
-        "              NEURASHIELD - COMPLETED FLOW"
-    )
-    print("=" * 70)
-
-    print(
-        f"Source IP              : "
-        f"{features['source_ip']}"
-    )
-
-    print(
-        f"Destination IP         : "
-        f"{features['destination_ip']}"
-    )
-
-    print(
-        f"Source Port            : "
-        f"{features['source_port']}"
-    )
-
-    print(
-        f"Destination Port       : "
-        f"{features['destination_port']}"
-    )
-
-    print(
-        f"Protocol               : "
-        f"{features['protocol']} "
-        f"({protocol_name(features['protocol'])})"
-    )
-
-    print(
-        f"Flow Duration          : "
-        f"{features['flow_duration']:.4f} sec"
-    )
-
-    print(
-        f"Total Packets          : "
-        f"{features['total_packets']}"
-    )
-
-    print(
-        f"Total Bytes            : "
-        f"{features['total_bytes']}"
-    )
-
-    print(
-        f"Packet Rate            : "
-        f"{features['packet_rate']:.2f} packets/sec"
-    )
-
-    print(
-        f"Byte Rate              : "
-        f"{features['byte_rate']:.2f} bytes/sec"
-    )
-
-    print(
-        f"Average Packet Size    : "
-        f"{features['average_packet_size']:.2f} bytes"
-    )
-
-    print(
-        f"SYN Count              : "
-        f"{features['syn_count']}"
-    )
-
-    print(
-        f"ACK Count              : "
-        f"{features['ack_count']}"
-    )
-
-    print(
-        f"FIN Count              : "
-        f"{features['fin_count']}"
-    )
-
-    print(
-        f"RST Count              : "
-        f"{features['rst_count']}"
-    )
-
-    print(
-        f"Unique Destination Ports : "
-        f"{features['unique_destination_ports']}"
-    )
-
-    print(
-        f"Flow Destination Ports : "
-        f"{features['flow_destination_port_count']}"
-    )
-
-    print(
-        f"Connection Frequency   : "
-        f"{features['connection_frequency']}"
-    )
-
-    print(
-        f"Interfaces             : "
-        f"{', '.join(features['interfaces']) or 'N/A'}"
-    )
-
-    print("=" * 70)
-
-
-# ============================================================
-# SELF TEST
-# ============================================================
-
-def self_test():
-
-    print()
-    print("=" * 70)
-    print(
-        "        NEURASHIELD STAGE 3 SELF-TEST"
-    )
-    print("=" * 70)
-
-    aggregator = FlowAggregator(
-        timeout=5,
-        connection_window=60,
-        destination_port_window=5
-    )
-
-    base = 1000.0
-
-    # --------------------------------------------------------
-    # SYN
-    # --------------------------------------------------------
-
-    syn = PacketMetadata(
-        timestamp=base,
-        source_ip="10.10.10.10",
-        destination_ip="10.10.20.10",
-        source_port=50000,
-        destination_port=80,
-        protocol=6,
-        packet_size=74,
-        tcp_flags="S",
-        interface="ens37",
-    )
-
-    aggregator.update(syn)
-
-    # --------------------------------------------------------
-    # SYN-ACK
-    # --------------------------------------------------------
-
-    syn_ack = PacketMetadata(
-        timestamp=base + 0.001,
-        source_ip="10.10.20.10",
-        destination_ip="10.10.10.10",
-        source_port=80,
-        destination_port=50000,
-        protocol=6,
-        packet_size=74,
-        tcp_flags="SA",
-        interface="ens38",
-    )
-
-    aggregator.update(syn_ack)
-
-    # --------------------------------------------------------
-    # ACK
-    # --------------------------------------------------------
-
-    ack = PacketMetadata(
-        timestamp=base + 0.002,
-        source_ip="10.10.10.10",
-        destination_ip="10.10.20.10",
-        source_port=50000,
-        destination_port=80,
-        protocol=6,
-        packet_size=66,
-        tcp_flags="A",
-        interface="ens37",
-    )
-
-    aggregator.update(ack)
-
-    flows = aggregator.flush()
-
-    if len(flows) != 1:
-
-        raise AssertionError(
-            "Bidirectional flow aggregation failed."
-        )
-
-    flow = flows[0]
-
-    features = aggregator.generate_features(
-        flow
-    )
-
-    # --------------------------------------------------------
-    # Tests
-    # --------------------------------------------------------
-
-    assert (
-        features["source_ip"]
-        == "10.10.10.10"
-    )
-
-    print(
-        "[PASS] Initiator direction"
-    )
-
-    assert (
-        features["destination_ip"]
-        == "10.10.20.10"
-    )
-
-    print(
-        "[PASS] Destination direction"
-    )
-
-    assert (
-        features["source_port"]
-        == 50000
-    )
-
-    print(
-        "[PASS] Source port"
-    )
-
-    assert (
-        features["destination_port"]
-        == 80
-    )
-
-    print(
-        "[PASS] Destination port"
-    )
-
-    assert (
-        features["total_packets"]
-        == 3
-    )
-
-    print(
-        "[PASS] Packet aggregation"
-    )
-
-    assert (
-        features["total_bytes"]
-        == 214
-    )
-
-    print(
-        "[PASS] Byte aggregation"
-    )
-
-    assert (
-        features["syn_count"]
-        == 2
-    )
-
-    print(
-        "[PASS] SYN count"
-    )
-
-    assert (
-        features["ack_count"]
-        == 2
-    )
-
-    print(
-        "[PASS] ACK count"
-    )
-
-    assert (
-        features["flow_destination_port_count"]
-        == 1
-    )
-
-    print(
-        "[PASS] Flow destination-port tracking"
-    )
-
-    assert (
-        features["unique_destination_ports"]
-        == 1
-    )
-
-    print(
-        "[PASS] Source-level destination-port diversity"
-    )
-
-    assert (
-        features["packets_forward"]
-        == 2
-    )
-
-    print(
-        "[PASS] Forward packet count"
-    )
-
-    assert (
-        features["packets_reverse"]
-        == 1
-    )
-
-    print(
-        "[PASS] Reverse packet count"
-    )
-
-    assert "ens37" in features["interfaces"]
-    assert "ens38" in features["interfaces"]
-
-    print(
-        "[PASS] Interface tracking"
-    )
-
-    # --------------------------------------------------------
-    # Connection frequency test
-    # --------------------------------------------------------
-
-    aggregator = FlowAggregator()
-
-    for index in range(3):
-
-        packet = PacketMetadata(
-            timestamp=2000.0 + index,
-            source_ip="10.10.10.10",
-            destination_ip=(
-                f"10.10.20.{20 + index}"
-            ),
-            source_port=40000 + index,
-            destination_port=80,
-            protocol=6,
-            packet_size=74,
-            tcp_flags="S",
-            interface="ens37",
-        )
-
-        aggregator.update(packet)
-
-    test_flow = list(
-        aggregator.active_flows.values()
-    )[-1]
-
-    test_features = (
-        aggregator.generate_features(
-            test_flow
-        )
-    )
-
-    assert (
-        test_features["connection_frequency"]
-        == 3
-    )
-
-    print(
-        "[PASS] Connection frequency"
-    )
-
-    # --------------------------------------------------------
-    # Destination-port diversity test
-    # --------------------------------------------------------
-
-    aggregator = FlowAggregator(
-        destination_port_window=5
-    )
-
-    scanned_ports = [
-        21,
-        22,
-        23,
-        25,
-        53,
-        80,
-        443,
-    ]
-
-    for index, port in enumerate(
-        scanned_ports
-    ):
-
-        packet = PacketMetadata(
-            timestamp=3000.0 + (index * 0.5),
-            source_ip="10.10.10.50",
-            destination_ip="10.10.20.10",
-            source_port=45000 + index,
-            destination_port=port,
-            protocol=6,
-            packet_size=74,
-            tcp_flags="S",
-            interface="ens37",
-        )
-
-        aggregator.update(packet)
-
-    scan_flow = list(
-        aggregator.active_flows.values()
-    )[-1]
-
-    scan_features = (
-        aggregator.generate_features(
-            scan_flow
-        )
-    )
-
-    assert (
-        scan_features[
-            "unique_destination_ports"
-        ]
-        == 7
-    )
-
-    print(
-        "[PASS] Source-level unique destination ports"
-    )
-
-    # --------------------------------------------------------
-    # Destination-port window expiry test
-    # --------------------------------------------------------
-
-    port_count_after_window = (
-        aggregator.get_unique_destination_ports(
-            "10.10.10.50",
-            3008.001
-        )
-    )
-
-    assert (
-        port_count_after_window
-        == 0
-    )
-
-    print(
-        "[PASS] Destination-port window expiration"
-    )
-
-    # --------------------------------------------------------
-    # Final result
-    # --------------------------------------------------------
-
-    print("-" * 70)
-
-    print(
-        "[PASS] STAGE 3 SELF-TEST: ALL TESTS PASSED"
-    )
-
-    print("=" * 70)
-    print()
-
-    print(
-        "Stage 3 is ready for integration."
-    )
-
-    print()
-
-
-# ============================================================
-# MAIN
-# ============================================================
-
-if __name__ == "__main__":
-    self_test()
+def print_flow(flow, aggregator=None):
+    print((aggregator or FlowAggregator()).generate_features(flow))

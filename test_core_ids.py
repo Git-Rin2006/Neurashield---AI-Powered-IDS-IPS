@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import sys
 import unittest
+import tempfile
 from pathlib import Path
 
 import database
@@ -20,15 +21,14 @@ class TestNeuraShieldCoreIDS(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.test_db_path = Path(__file__).parent / "test_neurashield.db"
-        if cls.test_db_path.exists():
-            os.remove(cls.test_db_path)
+        cls.temp_dir = tempfile.TemporaryDirectory()
+        cls.test_db_path = Path(cls.temp_dir.name) / "test.sqlite"
         database.init_db(cls.test_db_path)
 
     @classmethod
     def tearDownClass(cls):
-        if cls.test_db_path.exists():
-            os.remove(cls.test_db_path)
+        database.close_connection()
+        cls.temp_dir.cleanup()
 
     def test_01_database_operations(self):
         """Verify SQLite incident and traffic stats logging and queries."""
@@ -98,7 +98,9 @@ class TestNeuraShieldCoreIDS(unittest.TestCase):
 
     def test_03_ml_detector(self):
         """Verify ML anomaly and behavioral classification engine."""
-        ml_engine = MLDetector()
+        # Test the deterministic behavioral contract independently of an
+        # uncalibrated saved baseline. Saved-model loading is tested separately.
+        ml_engine = MLDetector(load_models=False, enable_self_learning=False, persist_models=False)
 
         # Benign flow
         benign_flow = {
